@@ -3,7 +3,7 @@ from __future__ import annotations
 import io
 import math
 import re
-from collections import Counter, defaultdict
+from collections import Counter
 
 import networkx as nx
 import numpy as np
@@ -457,7 +457,10 @@ def extract_hybrid(
         "mmr": _normalize_scores(mmr_res),
     }
 
-    total_w = sum(w.values()) or 1.0
+    total_w = sum(w.values())
+    if total_w <= 0:
+        w = {k: 0.2 for k in ("tfidf", "rake", "yake", "textrank", "mmr")}
+        total_w = 1.0
     all_terms = set().union(*[m.keys() for m in norm_maps.values()])
     fused = []
     lower_text = (text or "").lower()
@@ -475,6 +478,7 @@ def extract_hybrid(
             + w["mmr"] * s_mmr
         ) / total_w
         methods_hit = sum(1 for val in (s_tfidf, s_rake, s_yake, s_tr, s_mmr) if val > 0)
+        occ = len(re.findall(rf"\b{re.escape(term)}\b", lower_text))
         fused.append({
             "Keyword": term,
             "Hybrid Score": round(score, 4),
@@ -484,7 +488,7 @@ def extract_hybrid(
             "TextRank": round(s_tr, 3),
             "MMR Semantic": round(s_mmr, 3),
             "Methods Agreed": methods_hit,
-            "Occurrences": lower_text.count(term),
+            "Occurrences": occ,
         })
 
     fused.sort(key=lambda r: (r["Hybrid Score"], r["Methods Agreed"], r["Occurrences"]), reverse=True)

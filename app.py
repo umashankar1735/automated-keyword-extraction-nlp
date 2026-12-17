@@ -12,12 +12,7 @@ from extractors import (
     compute_document_stats,
     evaluate_diversity,
     extract_hybrid,
-    extract_mmr_semantic,
-    extract_rake,
     extract_text_from_upload,
-    extract_textrank_graph,
-    extract_tfidf,
-    extract_yake,
 )
 
 st.set_page_config(
@@ -257,13 +252,17 @@ def _render_chips(items):
     st.markdown(f'<div class="kw-chip-wrap">{"".join(chips)}</div>', unsafe_allow_html=True)
 
 
-def _render_highlighted_text(text, phrases):
-    escaped = _e(text)
+def _render_highlighted_text(text, phrases, max_chars=4000):
+    truncated = len(text) > max_chars
+    preview = text[:max_chars] if truncated else text
+    escaped = _e(preview)
     if phrases:
         sorted_p = sorted({p for p in phrases if len(p) >= 3}, key=len, reverse=True)
         pattern = re.compile(r"\b(" + "|".join(re.escape(_e(p)) for p in sorted_p) + r")\b", re.IGNORECASE)
         escaped = pattern.sub(lambda m: f'<span class="kw-mark">{m.group(0)}</span>', escaped)
     escaped = escaped.replace("\n", "<br/>")
+    if truncated:
+        escaped += '<br/><br/><em>… Showing highlighted preview of first 4,000 characters (full document analyzed).</em>'
     st.markdown(f'<div class="kw-highlight-box">{escaped}</div>', unsafe_allow_html=True)
 
 
@@ -367,6 +366,8 @@ with st.sidebar:
             "textrank": w_tr,
             "mmr": w_mmr,
         }
+        if sum(weights.values()) <= 0:
+            st.caption("All weights set to 0 — defaulting to equal weights (0.20 each).")
 
 _render_header(method_choice, top_k, ngram_choice, diversity)
 
@@ -420,17 +421,15 @@ fused_rows, graph, pagerank, per_method = extract_hybrid(
 if method_choice.startswith("Hybrid"):
     primary_pairs = [(r["Keyword"], r["Hybrid Score"]) for r in fused_rows]
 elif method_choice.startswith("MMR"):
-    primary_pairs = extract_mmr_semantic(active_text, top_k=top_k, ngram_range=ngram_range, diversity=diversity)
+    primary_pairs = per_method.get("MMR Semantic", [])
 elif method_choice.startswith("TF-IDF"):
-    primary_pairs = extract_tfidf(active_text, top_k=top_k, ngram_range=ngram_range)
+    primary_pairs = per_method.get("TF-IDF", [])
 elif method_choice.startswith("YAKE"):
-    primary_pairs = extract_yake(active_text, top_k=top_k, max_ngram=max(1, ngram_range[1]))
+    primary_pairs = per_method.get("YAKE!", [])
 elif method_choice.startswith("RAKE"):
-    primary_pairs = extract_rake(active_text, top_k=top_k, max_words=max(2, ngram_range[1]))
+    primary_pairs = per_method.get("RAKE", [])
 else:
-    primary_pairs, graph, pagerank = extract_textrank_graph(
-        active_text, top_k=top_k, window_size=window_size, ngram_range=ngram_range
-    )
+    primary_pairs = per_method.get("TextRank (Graph)", [])
 
 elapsed_ms = (time.perf_counter() - t0) * 1000.0
 div_stats = evaluate_diversity([k for k, _ in primary_pairs])
@@ -447,7 +446,10 @@ tab1, tab2, tab3, tab4 = st.tabs([
 
 with tab1:
     st.markdown("**Extracted Keyphrases (Ranked by Salience)**")
-    _render_chips(primary_pairs)
+    if primary_pairs:
+        _render_chips(primary_pairs)
+    else:
+        st.info("No valid technical keywords detected — try adding a longer scientific paragraph or widening the N-gram span.")
 
     c_left, c_right = st.columns([1.35, 1], gap="medium")
     with c_left:
@@ -455,26 +457,30 @@ with tab1:
         _render_highlighted_text(active_text, [k for k, _ in primary_pairs])
     with c_right:
         st.markdown("**Ranked Export Table**")
-        if method_choice.startswith("Hybrid") and fused_rows:
-            out_df = pd.DataFrame(fused_rows)
-        else:
-            out_df = pd.DataFrame([{"Rank": i + 1, "Keyword": k, "Score": round(s, 4)} for i, (k, s) in enumerate(primary_pairs)])
-        _safe_dataframe(out_df)
+        if primary_pairs:
+            if method_choice.startswith("Hybrid") and fused_rows:
+                out_df = pd.DataFrame(fused_rows)
+            else:
+                out_df = pd.DataFrame([{"Rank": i + 1, "Keyword": k, "Score": round(s, 4)} for i, (k, s) in enumerate(primary_pairs)])
+            _safe_dataframe(out_df)
 
-        csv_data = out_df.to_csv(index=False).encode("utf-8")
-        st.download_button(
-            "⬇️ Download Keywords CSV",
-            data=csv_data,
-            file_name="extracted_keywords.csv",
-            mime="text/csv",
-            use_container_width=True,
-        )
-        st.caption("Comma-separated Index Keywords:")
-        st.code(", ".join(k for k, _ in primary_pairs), language=None)
+            csv_data = out_df.to_csv(index=False).encode("utf-8")
+            st.download_button(
+                "⬇️ Download Keywords CSV",
+                data=csv_data,
+                file_name="extracted_keywords.csv",
+                mime="text/csv",
+                use_container_width=True,
+            )
+            st.caption("Comma-separated Index Keywords:")
+            st.code(", ".join(k for k, _ in primary_pairs), language=None)
+        else:
+            st.caption("No keywords available to export.")
 
 with tab2:
     if primary_pairs:
         chart_df = pd.DataFrame(primary_pairs[::-1], columns=["Keyword", "Score"])
+        max_x = max(float(chart_df["Score"].max()), 0.01)
         fig = go.Figure(
             go.Bar(
                 x=chart_df["Score"],
@@ -483,17 +489,20 @@ with tab2:
                 marker=dict(color=chart_df["Score"], colorscale="Blues"),
                 text=[f"{v:.3f}" for v in chart_df["Score"]],
                 textposition="outside",
+                cliponaxis=False,
             )
         )
         fig.update_layout(
             title=f"Top {len(primary_pairs)} Keywords — {method_choice.split(' (')[0]}",
             height=max(360, 28 * len(primary_pairs)),
-            margin=dict(l=10, r=40, t=45, b=20),
-            xaxis_title="Normalized / Algorithm Score",
+            margin=dict(l=10, r=55, t=45, b=20),
+            xaxis=dict(title="Normalized / Algorithm Score", range=[0, max_x * 1.18]),
             paper_bgcolor="rgba(0,0,0,0)",
             plot_bgcolor="rgba(0,0,0,0)",
         )
         st.plotly_chart(fig, use_container_width=True)
+    else:
+        st.info("No keywords extracted yet to chart.")
 
 with tab3:
     st.caption(
